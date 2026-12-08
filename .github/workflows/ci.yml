@@ -16,9 +16,36 @@ on:
     - cron: "0 21 * * *"      # 02:30 IST — after the working day, before the next one
   workflow_dispatch:
 
+permissions:
+  contents: read
+  actions: read                 # the gate reads this workflow's earlier runs
+
 jobs:
+  # Once-a-day gate: skip a SCHEDULED run when main's head is the same commit as the last green scheduled
+  # run (nothing to re-prove). PR and manual runs always go ahead. A red head is never "last green", so a
+  # drift failure keeps being retried each night until it is fixed.
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.g.outputs.run }}
+    steps:
+      - id: g
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" != schedule ]; then echo run=true >> "$GITHUB_OUTPUT"; exit 0; fi
+          last=$(gh run list -R "${{ github.repository }}" -w "${{ github.workflow }}" -e schedule -s success -L 1 --json headSha -q '.[0].headSha')
+          if [ "$last" = "${{ github.sha }}" ]; then
+            echo "main is still $last, already green on a scheduled run; skipping"
+            echo run=false >> "$GITHUB_OUTPUT"
+          else
+            echo run=true >> "$GITHUB_OUTPUT"
+          fi
+
   secrets:
     name: PII / secret scan
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     # gitleaks-action@v2 scans a pull_request by LISTING its commits via the API (`GET /pulls/{n}/commits`),
     # which needs `pull-requests: read` — a scope the repo's default read-only GITHUB_TOKEN does NOT grant, so
@@ -43,7 +70,8 @@ jobs:
         run: .githooks/pii-scan "origin/${{ github.base_ref }}...HEAD"
 
   bridge:
-    if: github.event_name != 'pull_request'   # ran on the author's pre-push; the PR gate that matters is `secrets`
+    needs: gate
+    if: needs.gate.outputs.run == 'true' && github.event_name != 'pull_request'   # ran on the author's pre-push; the PR gate that matters is `secrets`
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -53,7 +81,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[dev]"
+      # -c pins the libraries that shape the OpenAPI document to WLC's validated versions (see the file);
+      # unpinned, a FastAPI patch release turned the contract test red with no change here.
+      - run: pip install -e ".[dev]" -c constraints.txt
       - run: ruff check .
       # WealthLens-core is deliberately absent here: it is not on PyPI, and the bridge must behave
       # correctly without it (a missing engine is a STATE the UI renders — cold-start spec). Tests that
@@ -61,7 +91,8 @@ jobs:
       - run: pytest -q
 
   frontend:
-    if: github.event_name != 'pull_request'
+    needs: gate
+    if: needs.gate.outputs.run == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -87,7 +118,8 @@ jobs:
     # The three sanctioned browser flows (ADR-0010). Too slow for a push hook, so this is their scheduled
     # home — but they are runnable locally at any time with `npm run e2e`, and should be, before touching
     # a guarded flow. This job is the backstop, not the first place anyone finds out.
-    if: github.event_name != 'pull_request'
+    needs: gate
+    if: needs.gate.outputs.run == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     defaults:
       run:

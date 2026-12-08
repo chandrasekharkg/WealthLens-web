@@ -1,0 +1,14 @@
+# The libraries that shape the generated OpenAPI document, pinned to the versions WealthLens-core validated
+# (copied from WealthLens-core/constraints.txt). CI's bridge job installs with `-c constraints.txt` so the
+# contract test compares the committed openapi.json with what households actually run.
+#
+# Why this exists: fastapi>=0.110 floated, and FastAPI 0.165.1 added `"format": "binary"` to an upload
+# field's schema. Nothing in WLW changed, yet the nightly's contract test went red. A contract should
+# change when we choose to upgrade, not when PyPI publishes a patch release.
+#
+# Upgrading: bump these together with WealthLens-core/constraints.txt, then run
+# `python bridge/scripts/export_schema.py` and `npm run types` (in frontend/), and commit both files.
+fastapi==0.162.2
+pydantic==2.14.3
+pydantic_core==2.50.4
+starlette==1.10.0
