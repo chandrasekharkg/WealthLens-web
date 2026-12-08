@@ -16,9 +16,50 @@ on:
     - cron: "0 21 * * *"      # 02:30 IST — after the working day, before the next one
   workflow_dispatch:
 
+permissions:
+  contents: read
+  actions: read                 # the gate reads this workflow's earlier runs
+
 jobs:
+  # Once-a-day gate. A SCHEDULED run is skipped when main's head equals the head of the last scheduled run that
+  # really ran (green or red), unless that run is 7+ days old: an idle repo still gets one real run a week, which
+  # is what catches dependency drift (the FastAPI 0.165.1 case). Cancelled runs, budget stops (jobs with no
+  # steps) and runs this gate skipped don't count as having run. PR and manual runs always go ahead.
+  # Keep the job key `gate`: the run filter below excludes it by name.
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.g.outputs.run }}
+    steps:
+      - id: g
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R: ${{ github.repository }}
+          W: ${{ github.workflow }}
+          HEAD: ${{ github.sha }}
+        run: |
+          if [ "${{ github.event_name }}" != schedule ]; then echo run=true >> "$GITHUB_OUTPUT"; exit 0; fi
+          # the last scheduled run that really ran: green or red, with a job other than gate that started steps
+          # (not cancelled, not a budget stop, not a run this gate skipped)
+          last=
+          for id in $(gh run list -R "$R" -w "$W" -e schedule -L 30 --json databaseId,conclusion \
+                        -q '.[]|select(.conclusion=="success" or .conclusion=="failure")|.databaseId'); do
+            n=$(gh api "repos/$R/actions/runs/$id/jobs" -q '[.jobs[]|select(.name!="gate" and .conclusion!="skipped" and (.steps|length)>0)]|length')
+            [ "$n" -gt 0 ] && { last=$id; break; }
+          done
+          run=true
+          if [ -n "$last" ]; then
+            read -r sha at < <(gh run view "$last" -R "$R" --json headSha,createdAt -q '"\(.headSha) \(.createdAt)"')
+            age=$(( ( $(date +%s) - $(date -d "$at" +%s) ) / 86400 ))
+            [ "$sha" = "$HEAD" ] && [ "$age" -lt 7 ] && run=false
+            echo "last real run $last: ${sha:0:8}, $age days ago -> run=$run"
+          fi
+          echo run=$run >> "$GITHUB_OUTPUT"
+
   secrets:
     name: PII / secret scan
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     # gitleaks-action@v2 scans a pull_request by LISTING its commits via the API (`GET /pulls/{n}/commits`),
     # which needs `pull-requests: read` — a scope the repo's default read-only GITHUB_TOKEN does NOT grant, so
@@ -43,7 +84,8 @@ jobs:
         run: .githooks/pii-scan "origin/${{ github.base_ref }}...HEAD"
 
   bridge:
-    if: github.event_name != 'pull_request'   # ran on the author's pre-push; the PR gate that matters is `secrets`
+    needs: gate
+    if: needs.gate.outputs.run == 'true' && github.event_name != 'pull_request'   # ran on the author's pre-push; the PR gate that matters is `secrets`
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -53,7 +95,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[dev]"
+      # -c pins the libraries that shape the OpenAPI document to WLC's validated versions (see the file);
+      # unpinned, a FastAPI patch release turned the contract test red with no change here.
+      - run: pip install -e ".[dev]" -c constraints.txt
       - run: ruff check .
       # WealthLens-core is deliberately absent here: it is not on PyPI, and the bridge must behave
       # correctly without it (a missing engine is a STATE the UI renders — cold-start spec). Tests that
@@ -61,7 +105,8 @@ jobs:
       - run: pytest -q
 
   frontend:
-    if: github.event_name != 'pull_request'
+    needs: gate
+    if: needs.gate.outputs.run == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -87,7 +132,8 @@ jobs:
     # The three sanctioned browser flows (ADR-0010). Too slow for a push hook, so this is their scheduled
     # home — but they are runnable locally at any time with `npm run e2e`, and should be, before touching
     # a guarded flow. This job is the backstop, not the first place anyone finds out.
-    if: github.event_name != 'pull_request'
+    needs: gate
+    if: needs.gate.outputs.run == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     defaults:
       run:
