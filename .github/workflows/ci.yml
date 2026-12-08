@@ -21,9 +21,11 @@ permissions:
   actions: read                 # the gate reads this workflow's earlier runs
 
 jobs:
-  # Once-a-day gate: skip a SCHEDULED run when main's head is the same commit as the last green scheduled
-  # run (nothing to re-prove). PR and manual runs always go ahead. A red head is never "last green", so a
-  # drift failure keeps being retried each night until it is fixed.
+  # Once-a-day gate. A SCHEDULED run is skipped when main's head equals the head of the last scheduled run that
+  # really ran (green or red), unless that run is 7+ days old: an idle repo still gets one real run a week, which
+  # is what catches dependency drift (the FastAPI 0.165.1 case). Cancelled runs, budget stops (jobs with no
+  # steps) and runs this gate skipped don't count as having run. PR and manual runs always go ahead.
+  # Keep the job key `gate`: the run filter below excludes it by name.
   gate:
     runs-on: ubuntu-latest
     outputs:
@@ -32,15 +34,27 @@ jobs:
       - id: g
         env:
           GH_TOKEN: ${{ github.token }}
+          R: ${{ github.repository }}
+          W: ${{ github.workflow }}
+          HEAD: ${{ github.sha }}
         run: |
           if [ "${{ github.event_name }}" != schedule ]; then echo run=true >> "$GITHUB_OUTPUT"; exit 0; fi
-          last=$(gh run list -R "${{ github.repository }}" -w "${{ github.workflow }}" -e schedule -s success -L 1 --json headSha -q '.[0].headSha')
-          if [ "$last" = "${{ github.sha }}" ]; then
-            echo "main is still $last, already green on a scheduled run; skipping"
-            echo run=false >> "$GITHUB_OUTPUT"
-          else
-            echo run=true >> "$GITHUB_OUTPUT"
+          # the last scheduled run that really ran: green or red, with a job other than gate that started steps
+          # (not cancelled, not a budget stop, not a run this gate skipped)
+          last=
+          for id in $(gh run list -R "$R" -w "$W" -e schedule -L 30 --json databaseId,conclusion \
+                        -q '.[]|select(.conclusion=="success" or .conclusion=="failure")|.databaseId'); do
+            n=$(gh api "repos/$R/actions/runs/$id/jobs" -q '[.jobs[]|select(.name!="gate" and .conclusion!="skipped" and (.steps|length)>0)]|length')
+            [ "$n" -gt 0 ] && { last=$id; break; }
+          done
+          run=true
+          if [ -n "$last" ]; then
+            read -r sha at < <(gh run view "$last" -R "$R" --json headSha,createdAt -q '"\(.headSha) \(.createdAt)"')
+            age=$(( ( $(date +%s) - $(date -d "$at" +%s) ) / 86400 ))
+            [ "$sha" = "$HEAD" ] && [ "$age" -lt 7 ] && run=false
+            echo "last real run $last: ${sha:0:8}, $age days ago -> run=$run"
           fi
+          echo run=$run >> "$GITHUB_OUTPUT"
 
   secrets:
     name: PII / secret scan
